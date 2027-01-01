@@ -39,9 +39,10 @@ It also gives you a `severity` output, if you want to use the result in another 
 
 ## What it checks
 
-- Python pickle, including the ones inside PyTorch files
+- Python pickle, including inside PyTorch files, other zips and NumPy arrays
 - Java, .NET BinaryFormatter and Ruby Marshal
 - PHP and ViewState, in files with a name like `.ser`, `.dat` or `.viewstate`
+- Any of those compressed with gzip, bz2, xz or zlib
 
 **High** doesn't always mean an attack. Ordinary machine learning models use the same
 instructions. **Critical** means the file names something dangerous, like a shell command.
@@ -49,6 +50,9 @@ instructions. **Critical** means the file names something dangerous, like a shel
 ## What it misses
 
 - Anything stored in Git LFS, or bigger than 20 MB. It tells you when it skips one.
+- Anything past the first 4 MB of a compressed pickle, or the first 200 MB or 5,000 files
+  of a zip. It tells you about those too.
+- Other archives, such as `.tar` and `.7z`.
 - Serialised text pasted inside source code.
 - Older text-style pickles, unless the file is named like a pickle.
 - A clever enough attack. A clean result means it found nothing, not that the file is safe.

@@ -1,5 +1,5 @@
 """Runs check.py for real against a pretend GitHub API."""
-import io, json, os, pickle, subprocess, sys, tempfile, threading, unittest, zipfile
+import bz2, gzip, io, json, lzma, os, pickle, subprocess, sys, tempfile, threading, unittest, zipfile
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,7 +24,7 @@ def zipped(blob, name="archive/data.pkl"):
 
 
 class Run:
-    def __init__(self, files, fail_on="critical", comments=(), deny=False, event="pull_request"):
+    def __init__(self, files, fail_on="critical", comments=(), deny=False, event="pull_request", changed=0):
         self.sent, outer = [], self
         names = list(files)
 
@@ -50,7 +50,7 @@ class Run:
         srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         with tempfile.TemporaryDirectory() as d:
-            d = Path(d); (d / "e.json").write_text(json.dumps({event: {"number": 7}}))
+            d = Path(d); (d / "e.json").write_text(json.dumps({event: {"number": 7, "changed_files": changed}}))
             r = subprocess.run([sys.executable, str(ROOT / "check.py")], capture_output=True, text=True, cwd=d, env={
                 **os.environ, "GITHUB_EVENT_PATH": str(d / "e.json"), "GITHUB_REPOSITORY": "o/r",
                 "GITHUB_API_URL": f"http://127.0.0.1:{srv.server_port}", "CRUMBLE_TOKEN": "t", "NO_PROXY": "127.0.0.1",
@@ -76,6 +76,44 @@ class Check(unittest.TestCase):
     def test_inside_a_pytorch_style_zip(self):
         r = Run({"weights.pt": zipped(HOSTILE)})
         self.assertEqual(r.code, 1, r.out); self.assertIn("weights.pt > archive/data.pkl", r.summary)
+
+    def test_hiding_places(self):
+        npy = b"\x93NUMPY\x01\x00\x76\x00" + b"{'descr': '|O', 'fortran_order': False, 'shape': (1,), }".ljust(117) + b"\n"
+        files = {
+            "gz.pkl.gz": gzip.compress(HOSTILE), "gz.png": gzip.compress(HOSTILE),
+            "text.pkl.bz2": bz2.compress(pickle.dumps(Hostile(), 0)), "xz.joblib": lzma.compress(HOSTILE),
+            "other-name.pt": zipped(HOSTILE, "archive/data.bin"), "no-extension.zip": zipped(HOSTILE, "notes"),
+            "junk-first.pt": b"\x89PNG junk" + zipped(HOSTILE), "zip-in-zip.zip": zipped(zipped(HOSTILE), "inner"),
+            "array.npy": npy + HOSTILE, "arrays.npz": zipped(npy + HOSTILE, "a.npy"),
+            "second.pkl": pickle.dumps(1) + HOSTILE, "zip-on-the-end.pkl": HOSTILE + zipped(b"fine", "a.txt"),
+        }
+        r = Run(files)
+        rows = [l for l in r.summary.splitlines() if "**critical**" in l and l.startswith("|")]
+        for name in files:
+            with self.subTest(name): self.assertTrue(any(f"`{name}" in l for l in rows), r.summary)
+
+    def test_ordinary_archives_and_arrays_stay_quiet(self):
+        numbers = b"\x93NUMPY\x01\x00\x76\x00" + b"{'descr': '<f4', 'fortran_order': False, 'shape': (2,), }".ljust(117) + b"\n"
+        r = Run({"src.tar.gz": gzip.compress(b"hello " * 999), "a.docx": zipped(b"<xml/>", "word/document.xml"),
+                 "n.npy": numbers + b"\x80\x04\x80\x02\xff\xff\xff\xff", "w.zip": zipped(b"\x80\x04\xff\xff\xff", "archive/data/0"),
+                 "big.zip": zipped(b"\0" * (21 * 1024 * 1024), "weights")})
+        self.assertEqual((r.code, r.sent, r.output), (0, [], "severity=none"), r.out + r.summary)
+
+    def test_nested_zips_share_one_limit(self):
+        def pack(items):
+            out = io.BytesIO()
+            with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+                for i, b in enumerate(items): z.writestr(str(i), b)
+            return out.getvalue()
+        inner = pack([b"\0" * (19 << 20)] * 10)
+        r = Run({"many.zip": pack([pack([b"x"] * 90)] * 60), "bomb.zip": pack([inner] * 200), "deep.zip": pack([pack([pack([b"x"])])]),
+                 "big.zip": pack([b"\x1f\x8b\x08" + b"\0" * (21 << 20)])})
+        self.assertEqual(r.code, 0, r.out)
+        for s in ("first 5,000 files", "too much inside", "too many zips", "a file inside is too big"): self.assertIn(s, r.summary)
+
+    def test_says_when_github_left_files_out(self):
+        r = Run({"a.py": b"x"}, changed=3500)
+        self.assertEqual(len(r.sent), 1, r.out); self.assertIn("3,499 more files", r.summary)
 
     def test_ordinary_files_stay_quiet(self):
         r = Run({"README.md": b"(hello there.", "a.py": b"c = 1.", "x.php": b"a:1", "i.png": b"\x89PNG\r\n", "e.txt": b""})

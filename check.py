@@ -21,7 +21,9 @@ from crumble import analyze, detect, normalize, triage
 LEVELS = ["none", "low", "medium", "high", "critical"]
 MARKER = "<!-- crumble-action -->"
 MAX_FILE = 20 * 1024 * 1024
-MAX_MEMBERS = 50
+MAX_MEMBERS = 5_000          # files looked at inside one zip, counting zips inside it
+MAX_UNZIPPED = 200 * 1024 * 1024  # read from one zip in total, same again
+MAX_DEPTH = 2                # a zip inside a zip, and no further
 MAX_ROWS = 50
 
 # Names that usually hold serialised data. Anything else has to start with an
@@ -74,51 +76,111 @@ class GitHub:
                 return
 
 
-def judge(data: bytes, path: str) -> Finding | None:
+def named(path: str) -> bool:
+    """Is it named like serialised data? model.pkl.gz counts."""
+    return re.sub(r"\.(gz|bz2|xz|z)$", "", path.lower()).endswith(EXTENSIONS)
+
+
+def looks_packed(head: bytes) -> bool:
+    return head[:3] == b"\x1f\x8b\x08" or head[:3] == b"BZh" or head[:6] == b"\xfd7zXZ\x00"
+
+
+def judge(data: bytes, path: str, trusted_name: bool) -> tuple[Finding | None, str | None]:
     norm = normalize(data)
     fmt, _confidence, _reason = detect(norm)
-    if fmt == "unknown":
-        return None
+    if fmt == "unknown" or not (trusted_name or SIGNATURES.match(norm.data)):
+        return None, None
     a = analyze(fmt, norm)
+    if fmt == "pickle" and a.truncated and not a.danger and not trusted_name:
+        return None, None  # two bytes that happen to match, not a pickle
+    partly = [layer for layer in norm.layers if "only" in layer or "cut short" in layer]
+    partly += [n for n in a.notes if n.startswith("only the first")]
     v = triage(a)
-    return Finding(path, v.severity, v.headline, a.classes)
+    return Finding(path, v.severity, v.headline, a.classes), ("; ".join(partly) or None)
 
 
-def check_file(data: bytes, path: str) -> tuple[list[Finding], str | None]:
+def numpy_objects(data: bytes) -> bytes | None:
+    """The pickle in a .npy file, which NumPy uses for arrays of Python objects."""
+    if data[:6] != b"\x93NUMPY" or len(data) < 12:
+        return None
+    start, size = (10, int.from_bytes(data[8:10], "little")) if data[6] == 1 else (12, int.from_bytes(data[8:12], "little"))
+    header, body = data[start:start + size], data[start + size:]
+    return body if b"O" in header and body else None
+
+
+class Budget:
+    """Shared by a zip and every zip inside it, so nesting can't be used to stall the check."""
+    def __init__(self):
+        self.members, self.size = MAX_MEMBERS, MAX_UNZIPPED
+
+
+def check_file(data: bytes, path: str, depth: int = 0, budget: Budget | None = None) -> tuple[list[Finding], str | None]:
     """Findings for one file, and a reason if some of it couldn't be checked."""
+    budget = budget or Budget()
     if data.startswith(b"version https://git-lfs"):
         return [], "stored in Git LFS"
-    if data[:4] == b"PK\x03\x04":
-        return check_zip(data, path)
-    if not path.lower().endswith(EXTENSIONS) and not SIGNATURES.match(data):
-        return [], None
-    found = judge(data, path)
-    return ([found] if found else []), None
-
-
-def check_zip(data: bytes, path: str) -> tuple[list[Finding], str | None]:
-    """PyTorch files are zips with a pickle inside."""
     found: list[Finding] = []
-    skipped = None
+    reasons: list[str] = []
+
+    trusted = named(path)
+    blob = numpy_objects(data)
+    if blob is not None:
+        trusted = True
+    else:
+        blob = data
+    if trusted or SIGNATURES.match(blob) or looks_packed(blob):
+        f, why = judge(blob, path, trusted)
+        found += [f] if f else []
+        reasons += [why] if why else []
+
+    # A zip's index is at the end, so one still opens with something stuck on the front.
+    starts_as_zip = data[:4] == b"PK\x03\x04"
+    if starts_as_zip or b"PK\x05\x06" in data[-66_000:]:
+        if depth >= MAX_DEPTH:
+            reasons.append("there are too many zips inside each other")
+        else:
+            inside, why = check_zip(data, path, depth, budget)
+            found += inside
+            if why and (starts_as_zip or inside):
+                reasons.append(why)
+    return found, "; ".join(dict.fromkeys(reasons)) or None
+
+
+def check_zip(data: bytes, path: str, depth: int, budget: Budget) -> tuple[list[Finding], str | None]:
+    """PyTorch files are zips with a pickle inside. Names can't be trusted, so look at them all."""
+    found: list[Finding] = []
+    reasons: list[str] = []
     try:
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            inside = [i for i in z.infolist() if i.filename.lower().endswith((".pkl", ".pickle", ".joblib"))]
-            if len(inside) > MAX_MEMBERS:
-                skipped = f"only the first {MAX_MEMBERS} pickles inside were checked"
-            for info in inside[:MAX_MEMBERS]:
-                with z.open(info) as fh:
-                    blob = fh.read(MAX_FILE + 1)
-                if len(blob) > MAX_FILE:
-                    skipped = "a pickle inside is too big"
-                    continue
-                f = judge(blob, f"{path} > {info.filename}")
-                if f:
-                    found.append(f)
-    except (zipfile.BadZipFile, RuntimeError, NotImplementedError, OSError, EOFError, ValueError) as e:
-        skipped = f"the zip couldn't be read ({type(e).__name__})"
-    except Exception as e:  # zlib.error and friends from a deliberately broken archive
-        skipped = f"the zip couldn't be read ({type(e).__name__})"
-    return found, skipped
+        archive = zipfile.ZipFile(io.BytesIO(data))
+        members = [i for i in archive.infolist() if not i.is_dir()]
+    except Exception as e:  # a deliberately broken zip can raise almost anything
+        return [], f"the zip couldn't be read ({type(e).__name__})"
+    for info in members:
+        if budget.members <= 0:
+            reasons.append(f"only the first {MAX_MEMBERS:,} files inside were checked")
+            break
+        budget.members -= 1
+        if budget.size <= 0:
+            reasons.append("there was too much inside to check it all")
+            break
+        try:
+            with archive.open(info) as fh:
+                blob = fh.read(min(MAX_FILE, budget.size) + 1)
+        except Exception as e:
+            reasons.append(f"a file inside couldn't be read ({type(e).__name__})")
+            continue
+        budget.size -= len(blob)
+        # Big model weights are normal, so only mention one if it could hide something.
+        if len(blob) > MAX_FILE:
+            if (named(info.filename) or SIGNATURES.match(blob) or looks_packed(blob)
+                    or blob[:4] == b"PK\x03\x04" or numpy_objects(blob) is not None):
+                reasons.append("a file inside is too big")
+            continue
+        inside, why = check_file(blob, f"{path} > {info.filename}", depth + 1, budget)
+        found += inside
+        if why:
+            reasons.append(why)
+    return found, "; ".join(dict.fromkeys(reasons)) or None
 
 
 def code(text: str, limit: int = 120) -> str:
@@ -196,8 +258,9 @@ def main() -> int:
     gh = GitHub(os.environ["CRUMBLE_TOKEN"], os.environ.get("GITHUB_API_URL", "https://api.github.com"))
     findings: list[Finding] = []
     skipped: list[tuple[str, str]] = []
-    count = 0
+    count = listed = 0
     for f in gh.pages(f"/repos/{repo}/pulls/{number}/files"):
+        listed += 1
         if f["status"] == "removed" or not f.get("sha"):
             continue
         count += 1
@@ -213,6 +276,10 @@ def main() -> int:
         findings += found
         if why:
             skipped.append((f["filename"], why))
+
+    missing = (pr.get("changed_files") or 0) - listed
+    if missing > 0:
+        skipped.append((f"{missing:,} more files", "GitHub only lists the first 3,000 in a pull request"))
 
     top = worst(findings)
     body = report(findings, skipped)

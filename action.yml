@@ -1,0 +1,30 @@
+name: crumble check
+description: Checks files in a pull request for dangerous pickles and other serialised data, without ever loading them.
+author: Terry White
+branding:
+  icon: shield
+  color: orange
+inputs:
+  github-token:
+    description: Used to read the pull request and leave one comment.
+    default: ${{ github.token }}
+  fail-on:
+    description: "Fail the check at this severity or above: low, medium, high, critical or never."
+    default: critical
+  comment:
+    description: "Set to false to only write to the job summary."
+    default: "true"
+outputs:
+  severity:
+    description: "The worst thing found: none, low, medium, high or critical."
+    value: ${{ steps.check.outputs.severity }}
+runs:
+  using: composite
+  steps:
+    - id: check
+      shell: bash
+      run: python3 "$GITHUB_ACTION_PATH/check.py"
+      env:
+        CRUMBLE_TOKEN: ${{ inputs.github-token }}
+        CRUMBLE_FAIL_ON: ${{ inputs.fail-on }}
+        CRUMBLE_COMMENT: ${{ inputs.comment }}

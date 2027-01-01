@@ -22,11 +22,11 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: b1scu1td3stroy3r/crumble-action@main
+      - uses: b1scu1td3stroy3r/crumble-action@v1
 ```
 
 You don't need to check out the code first. It reads the files through GitHub's API.
-There's no release yet, so to stop it changing under you, swap `main` for a full commit ID.
+`v1` gets fixes as they come out. To stop it changing under you, swap it for a full commit ID.
 
 ## Settings
 
